@@ -25,7 +25,7 @@
       clear();
       resolve(value);
     };
-    script.src = new URL('r/' + packet + '.js', root).href;
+    script.src = new URL('r/' + packet + '.js'+new URL(self.src).search, root).href;
     script.onerror = () => { clear(); reject(new Error('packet missing')); };
     script.onload = () => { clear(); reject(new Error('invalid packet structure')); };
     document.head.appendChild(script);
@@ -59,7 +59,90 @@
     });
   }
 
-  function enableLinks(token,pages) {
+    // Private to this document. The public file tree only contains opaque packets.
+  function editionAssets(key,files){
+    const waiting=new WeakMap(), loaded=new Map(), requested=new WeakMap();
+    const prefix=new URL('pack/radar/',root);
+    const lookup=url=>{
+      if(url.origin!==prefix.origin||url.protocol!==prefix.protocol||!url.pathname.startsWith(prefix.pathname))return;
+      const name=decodeURIComponent(url.pathname.slice(prefix.pathname.length));
+      return Object.hasOwn(files,name)?name:undefined;
+    };
+    window.__demoMedia=encoded=>waiting.get(document.currentScript)?.(encoded);
+    function load(name){
+      if(loaded.has(name))return loaded.get(name);
+      const file=files[name];
+      const task=new Promise((resolve,reject)=>{
+        const tag=document.createElement('script');
+        const finish=()=>{waiting.delete(tag);tag.remove()};
+        waiting.set(tag,x=>{finish();resolve(x)});
+        tag.onload=tag.onerror=()=>{finish();reject(new Error('File unavailable'))};
+        tag.src=new URL('media/'+file.id+'.js',root).href;
+        document.head.appendChild(tag);
+      }).then(async encoded=>{
+        const packet=decode(encoded);
+        const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:packet.subarray(0,12),
+          additionalData:new TextEncoder().encode('demo-asset-v1/pack/radar/'+name)},key,packet.subarray(12));
+        return URL.createObjectURL(new Blob([plain],{type:file.type}));
+      }).catch(e=>{loaded.delete(name);throw e});
+      loaded.set(name,task);
+      return task;
+    }
+    function picture(img){
+      const src=img.dataset.figure;
+      if(!src||requested.get(img)===src)return;
+      requested.set(img,src);
+      const url=new URL(src,document.baseURI),name=lookup(url);
+      if(!name){if(url.protocol==='data:'||url.protocol==='blob:')img.src=src;return}
+      load(name).then(uri=>{if(img.dataset.figure===src)img.src=uri}).catch(()=>{requested.delete(img);img.title='Повторіть відкриття зображення'});
+    }
+    function scan(el){
+      if(el.matches?.('img[data-figure]'))picture(el);
+      el.querySelectorAll?.('img[data-figure]').forEach(picture);
+    }
+    const observer=new MutationObserver(changes=>{
+      for(const change of changes){
+        if(change.type==='attributes')picture(change.target);
+        else change.addedNodes.forEach(scan);
+      }
+    });
+    observer.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['data-figure']});
+    scan(document);
+    load('assets/roles.png').then(uri=>document.documentElement.style.setProperty('--radar-roles','url("'+uri+'")')).catch(()=>{});
+    return (dest,a)=>{
+      const name=lookup(dest);if(!name)return false;
+      const preview=!a.hasAttribute('download')&&/^(application\/pdf|image\/)/.test(files[name].type);
+      const tab=preview?window.open('about:blank','_blank'):null;
+      if(tab){tab.opener=null;tab.document.title='Green Radar';tab.document.body.textContent='Завантажуємо документ…'}
+      const previous=a.style.cursor;a.style.cursor='progress';a.setAttribute('aria-busy','true');
+      load(name).then(uri=>{
+        if(tab&&!tab.closed&&files[name].type==='application/pdf'){
+          const doc=tab.document, link=doc.createElement('a');
+          doc.documentElement.lang='uk';
+          const meta=doc.createElement('meta');meta.name='viewport';meta.content='width=device-width, initial-scale=1';doc.head.append(meta);
+          doc.title=name.split('/').pop()+' · Green Radar';
+          doc.body.style.cssText='display:flex;flex-direction:column;margin:0;height:100dvh;background:#f7f9f8;font:500 15px/1.5 system-ui';
+          link.href=uri;link.download=name.split('/').pop();link.textContent='Завантажити PDF · '+link.download;
+          link.style.cssText='padding:14px 20px;align-self:start;color:#175b40;overflow-wrap:anywhere';
+          doc.body.replaceChildren(link);
+          if(tab.navigator.pdfViewerEnabled!==false){
+            const frame=doc.createElement('iframe');frame.title=doc.title;
+            frame.style.cssText='border:0;width:100%;flex:1';frame.src=uri+dest.hash;
+            doc.body.append(frame);
+          }
+        }else if(tab&&!tab.closed)tab.location.replace(uri+dest.hash);
+        else if(!tab){
+          const file=document.createElement('a');file.href=uri;
+          file.download=a.download||name.split('/').pop();document.body.append(file);file.click();file.remove()
+        }
+      }).catch(()=>{if(tab&&!tab.closed)tab.close();alert('Не вдалося завантажити документ. Перевірте з’єднання та повторіть спробу.')})
+        .finally(()=>{a.style.cursor=previous;a.removeAttribute('aria-busy')});
+      return true
+    };
+  }
+
+
+  function enableLinks(token,pages,download) {
     let timer;
     function notice() {
       let box = document.getElementById('demo-offline');
@@ -77,7 +160,7 @@
     }
     function follow(event) {
       if(event.defaultPrevented || event.button>1) return;
-      const a=event.target.closest?.('a[href]');
+      const a=event.composedPath().find(node=>node instanceof Element && node.matches('a[href]'));
       if(!a || !a.getAttribute('href') || a.getAttribute('href').startsWith('#'))return;
       const dest=new URL(a.getAttribute('href'),document.baseURI);
       if (!['http:','https:','file:'].includes(dest.protocol))return;
@@ -88,6 +171,7 @@
       }
       if(dest.pathname===location.pathname && dest.search===location.search && dest.hash)return;
       event.preventDefault();
+      if(download?.(dest,a))return;
       if(!pages.has(bare(dest))) { notice(); return; }
       // Never place an invitation in the DOM, request path or referrer.
       const hash=dest.hash.slice(1);
@@ -123,13 +207,13 @@
       name:'AES-GCM',iv:bytes.subarray(0,12),additionalData:new TextEncoder().encode(channel+'/'+path)
     },key,bytes.subarray(12));
     const stream=new Blob([zipped]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const {html,paths}=await new Response(stream).json();
+    const {html,paths,files}=await new Response(stream).json();
     const pages=new Set(paths.map(p=>bare(new URL(p,root))));
     document.open();
     if (path==='Investments.html' && window===top) serveFrames(token,pages);
     document.write(html);
     document.close();
-    enableLinks(token,pages);
+    enableLinks(token,pages,files?editionAssets(key,files):null);
   } catch {
     if (document.getElementById('gate-title'))failed();
   }
